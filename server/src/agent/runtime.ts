@@ -1,4 +1,7 @@
 import { researchPageHtml, reportSummary } from './researchPage.js';
+import { tgApproval, tgNotify } from './telegram.js';
+import { writeProcedure, worthWriting } from './procedures.js';
+import { taskReceipt } from './spend.js';
 import { knowHowFor } from './knowledge.js';
 import { getMemorySettings, MEMORY_TOOLS, memoryContext } from './memory.js';
 import { isQuietResult } from './powers.js';
@@ -288,6 +291,7 @@ export class AgentRuntime {
     if (o.taskId) {
       this.store.addTaskEvent(o.taskId, 'waiting', `Waiting for you: ${input.title}`);
       this.store.addInbox(owner, input.kind === 'approval' ? 'approval' : 'question', input.kind === 'approval' ? `Approve? ${input.title}` : input.title, input.body, p.id);
+      void tgApproval(this.store, owner, { id: p.id, kind: input.kind, title: input.title, body: input.body, secret: !!input.secret, fields: input.fields?.map((f) => ({ label: f.label, value: String(f.value) })) });
     }
     o.onCreated?.(p);
     return new Promise<AskResult>((resolve) => {
@@ -377,6 +381,8 @@ export class AgentRuntime {
         }
         this.store.finishTask(task.id, 'done', { result: quiet ? 'Nothing needed you.' : text, noteId });
         if (!quiet && !task.input.teamFrom) this.store.addInbox(task.owner, task.scheduleId ? 'schedule_done' : 'task_done', task.title, chatText, task.id);
+        // Telegram channel (agent/telegram.ts): a job from Telegram answers there; others when the user turned results on
+        if (!quiet && !task.input.teamFrom && !task.input.teamTask) void tgNotify(this.store, task.owner, task.input.telegramChat ? chatText : `${task.title}\n\n${chatText}`, { fromTelegram: !!task.input.telegramChat });
         if (quiet) {
           this.store.addTaskEvent(task.id, 'done', 'Nothing to report');
           return;
@@ -389,6 +395,7 @@ export class AgentRuntime {
       const cancelledByUser = this.store.getTaskById(task.id)?.status === 'cancelled';
       this.store.finishTask(task.id, ctrl.signal.aborted ? 'cancelled' : 'failed', { error: msg });
       if (!cancelledByUser) this.store.addInbox(task.owner, 'task_failed', task.title, `This task did not finish: ${msg}`, task.id);
+      if (!cancelledByUser && task.input.telegramChat) void tgNotify(this.store, task.owner, `This did not finish: ${msg}`, { fromTelegram: true });
       logger.warn('background task failed', { taskId: task.id, err: msg });
     } finally {
       clearTimeout(timeout);
@@ -423,6 +430,19 @@ export class AgentRuntime {
    * user is never asked to say "continue". Returns the line to tell the user, or null when the
    * chain of continuations is used up.
    */
+  /** a message the user sent on Telegram (agent/telegram.ts): runs as a background job that answers there */
+  startTelegramJob(owner: string, text: string, chatId: number): string {
+    const title = text.replace(/\s+/g, ' ').trim().slice(0, 80) || 'Telegram message';
+    const t = this.store.createTask(owner, 'agent', title, {
+      prompt: `[The user wrote this to you on Telegram. Your final answer is sent back to them in Telegram, so keep it short and plain text.]\n${text.slice(0, 6000)}`,
+      telegramChat: chatId,
+      saveAsNote: false,
+    });
+    this.store.addTaskEvent(t.id, 'queued', 'From Telegram');
+    this.kick();
+    return t.id;
+  }
+
   continueInBackground(owner: string, o: { title: string; prompt: string; messages: ProviderMessage[]; conversationId?: string | null; timezone?: string; part?: number; from?: string }): string | null {
     const part = (o.part ?? 0) + 1;
     if (part > this.config.agent.maxContinuations) return null;
@@ -517,6 +537,15 @@ export class AgentRuntime {
       // finished: the checkpoint is no longer needed (keeps the synced database small)
       const { resume: _r, checkpoint: _c, ...rest } = this.store.getTaskById(task.id)?.input ?? task.input;
       this.store.updateTaskInput(task.id, rest);
+    }
+    // cost receipt for this task (agent/spend.ts): tokens always, dollars when the user priced their model
+    const rc = taskReceipt(this.store, task.owner, task.id);
+    if (rc) this.store.addTaskEvent(task.id, 'receipt', `Cost: ${rc.cost > 0 ? `$${rc.cost.toFixed(rc.cost < 0.01 ? 4 : 2)}` : '$0 (free tier)'} · ${(rc.inputTokens + rc.outputTokens).toLocaleString('en-US')} tokens`);
+    // procedure note (agent/procedures.ts): how this website job was done, for next time; after the result, never in its way
+    if (!res.handedOff && res.text.trim() && worthWriting(res.trace)) {
+      void writeProcedure(this.store, task.owner, { provider, model: this.config.chat.model }, { title: task.title, prompt, trace: res.trace ?? [] })
+        .then((n) => n && this.store.addTaskEvent(task.id, 'note', `${n.updated ? 'Updated' : 'Saved'} the procedure "${n.title}" for next time`))
+        .catch(() => {});
     }
     if (!res.text.trim()) throw new Error('The model returned an empty result.');
     // The result is what the user reads: the final answer, not the narration between tool calls.

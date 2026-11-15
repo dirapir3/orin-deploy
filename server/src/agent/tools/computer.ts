@@ -6,6 +6,8 @@ import { SANDBOX_WORKDIR, sandboxPath, shq, type SandboxSession } from '../sandb
 import { holdSecret, redactSecrets, resolveSecrets, secretsSchema } from '../sandbox/secrets.js';
 import { BROWSER_PY, BROWSER_PY_VERSION } from '../sandbox/browserScript.js';
 import { revealLogin } from '../vault.js';
+import { CARD_FIELDS, cardValue, findCard } from '../cards.js';
+import { logActivity } from '../activityLog.js';
 import { saveMediaBytes } from './image.js';
 import { exportSignins, forgetSignins, savedSigninsRev, signinSites, stageSignins } from '../browserState.js';
 import { hide, log, sandboxNeeds, secretNetRisk, short, withSandbox } from './sandbox.js';
@@ -182,6 +184,35 @@ interface PageResult {
   signins_rev?: string;
 }
 
+/** card uses the user approved: owner|card|host -> when (later fields of the same card on the same site go on without asking again) */
+const approvedCard = new Map<string, number>();
+function pageHost(owner: string): string {
+  try {
+    const u = lastPage.get(owner)?.url;
+    return u ? new URL(u).host : '';
+  } catch {
+    return '';
+  }
+}
+async function cardApproval(ref: string, field: string, ctx: ToolContext) {
+  const row = findCard(ctx.services.store, ctx.owner.split('#')[0]!, ref);
+  if (!row) return null; // the handler says the card is missing
+  const host = pageHost(ctx.owner);
+  const at = approvedCard.get(`${ctx.owner}|${row.id}|${host}`) ?? 0;
+  if (Date.now() - at < 10 * 60_000) return null;
+  const last4 = cardValue(row, 'number').slice(-4);
+  return {
+    title: `Use your card ending ${last4}${host ? ` on ${host}` : ''}`,
+    headline: lastPage.get(ctx.owner)?.url ?? '',
+    body: 'Orin wants to type your saved card into this page. The card details go straight from your vault into the page; she never sees them. Paying still needs your approval when she presses the pay button.',
+    fields: [
+      { label: 'Card', value: `${row.name} (ending ${last4})` },
+      { label: 'Site', value: host || 'unknown' },
+      { label: 'First detail', value: field },
+    ],
+  };
+}
+
 /** The last page each owner saw, so an approval card can name the page and the control. */
 const lastPage = new Map<string, { url: string; elements: El[] }>();
 /** The live-view link each owner last opened, so an approval card can offer "watch it" without starting anything. */
@@ -269,6 +300,8 @@ export const sandboxBrowserTool = defineTool({
     text: z.string().max(5000).optional().describe('type: the text; click: visible text when there is no ref'),
     login: z.string().max(120).optional().describe('type: Secure Vault entry to type from (instead of text)'),
     field: z.enum(['username', 'password']).optional().describe('type with login: which part to type'),
+    card: z.string().max(120).optional().describe('type: a saved payment card (its label, or its last 4 digits) to type from instead of text; the user approves each card use'),
+    card_field: z.enum(CARD_FIELDS as [string, ...string[]]).optional().describe('type with card: number, expiry (MM/YY), exp_month, exp_year, cvc, name or postal'),
     enter: z.boolean().optional(),
     value: z.string().max(300).optional().describe('select: the option text'),
     key: z.string().max(40).optional().describe('press: e.g. Enter, Tab, Escape, ArrowDown'),
@@ -283,6 +316,7 @@ export const sandboxBrowserTool = defineTool({
   needs: ({ services, owner }) => sandboxNeeds(services, owner),
   timeoutMs: 170_000,
   approval: async (a, ctx) => {
+    if (a.action === 'type' && a.card) return cardApproval(a.card, a.card_field ?? 'number', ctx);
     if (!a.confirm || !['click', 'press', 'type'].includes(a.action)) return null;
     const page = lastPage.get(ctx.owner);
     const el = a.ref ? page?.elements.find((e) => e.ref === a.ref) : undefined;
@@ -351,6 +385,20 @@ export const sandboxBrowserTool = defineTool({
       act.text_env = 'ORIN_SECRET';
       act.domain = row.domain;
       delete act.text;
+      if (a.field !== 'username') logActivity(ctx.services.store.db, ctx.owner, { kind: 'sign_in', title: `Signed in with "${row.name}"`, detail: `${pageHost(ctx.owner) || row.domain} (saved for ${row.domain})`, outcome: 'password typed from the vault', taskId: ctx.taskId, tool: 'sandbox_browser' });
+    }
+    if (a.action === 'type' && a.card) {
+      const row = findCard(ctx.services.store, ctx.owner.split('#')[0]!, a.card);
+      if (!row) return { ok: false, content: `No saved card matches "${a.card}". The user adds cards in the app (Secure Vault > Cards); ask them to.`, summary: 'No such card' };
+      const field = (a.card_field ?? 'number') as (typeof CARD_FIELDS)[number];
+      const value = cardValue(row, field);
+      if (!value) return { ok: false, content: `The card "${row.name}" has no ${field} saved.`, summary: 'Card detail missing' };
+      holdSecret(ctx.owner, `card:${row.id}:${field}`, value);
+      envs.ORIN_SECRET = value;
+      act.text_env = 'ORIN_SECRET';
+      delete act.text;
+      approvedCard.set(`${ctx.owner}|${row.id}|${pageHost(ctx.owner)}`, Date.now());
+      logActivity(ctx.services.store.db, ctx.owner, { kind: 'card', title: `Used card "${row.name}"`, detail: `${field} typed on ${pageHost(ctx.owner) || 'a page'}`, outcome: 'typed from the vault', taskId: ctx.taskId, tool: 'sandbox_browser' });
     }
     if (a.action === 'click' && a.ref === undefined && !a.text) return { ok: false, content: 'click needs ref (the element number) or text.', summary: 'Nothing to click' };
     const t0 = Date.now();

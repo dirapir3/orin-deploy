@@ -34,6 +34,7 @@ import { codeAuditTool } from './audit.js';
 import { gitTools } from './git.js';
 import { mailTools } from './mail.js';
 import { powerTools } from '../powers.js';
+import { nodTools } from './nod.js';
 
 export const ALL_TOOLS: ToolDef[] = [
   webSearchTool,
@@ -92,6 +93,7 @@ export const ALL_TOOLS: ToolDef[] = [
   ...gitTools,
   ...mailTools,
   ...powerTools,
+  ...nodTools,
 ];
 
 export function buildToolRegistry(extra: ToolDef[] = []): ToolRegistry {

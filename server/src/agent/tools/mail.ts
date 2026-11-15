@@ -107,7 +107,7 @@ export function mailConfigFor(row: VaultRow): MailConfig | null {
 const setupHelp =
   'To connect an email account: the user makes an app password for it (Gmail: turn on 2-Step Verification, then create one at https://myaccount.google.com/apppasswords; Outlook, Yahoo and iCloud have the same in their security settings), then ask_secret with kind login, site gmail.com (or their provider\'s domain), name like "Gmail", so they type their address and that app password into the secure field. Then email_check with that login. For another provider, pass imap and smtp to email_check.';
 
-function pickLogin(ctx: ToolContext, name?: string): { row: VaultRow; cfg: MailConfig } | string {
+export function pickLogin(ctx: ToolContext, name?: string): { row: VaultRow; cfg: MailConfig } | string {
   const owner = ctx.owner.split('#')[0]!;
   const store = ctx.services.store;
   if (name) {
@@ -137,7 +137,7 @@ export interface MailRun {
 }
 
 /** Runs one mail action on the computer with the login's values as environment variables. */
-async function runMail(ctx: ToolContext, row: VaultRow, cfg: MailConfig, act: Record<string, unknown>): Promise<MailRun> {
+export async function runMail(ctx: ToolContext, row: VaultRow, cfg: MailConfig, act: Record<string, unknown>): Promise<MailRun> {
   const login = revealLogin(row);
   holdSecret(ctx.owner, row.name, login.password);
   ctx.secrets?.add(login.password);

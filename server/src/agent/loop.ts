@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { logActivity } from './activityLog.js';
+import { policyCard, setWordsSource, userWordsOf } from './policy.js';
+import { noteUsage, spendGate } from './spend.js';
 import type { ChatProvider, ProviderMessage, ToolCall } from '../ai/types.js';
 import { AppError } from '../errors.js';
 import { WorkTracker } from './craft.js';
@@ -119,6 +122,8 @@ export interface RunAgentResult {
    * answer came before a trailing tool call), and is empty when the model wrote nothing at all.
    */
   reply: string;
+  /** every tool call of this run, in order, with a short summary (procedure notes, agent/procedures.ts) */
+  trace?: { name: string; ok: boolean; summary: string; args: string }[];
   /** tools that ended with ok=false, in order (names), so callers never claim plain success */
   failedTools: string[];
 }
@@ -172,10 +177,20 @@ export async function executeTool(tool: ToolDef | undefined, call: ToolCall, ctx
     return { ok: false, content: `Error: could not prepare the approval for ${call.name}: ${(e as Error)?.message ?? e}. Nothing was done.`, summary: 'Approval failed' };
   }
   if (card) {
+    // n8n Nod idea: a separate check that the user's own words asked for this action (agent/policy.ts)
+    if (ctx.ask) card = (await policyCard(ctx, call.name, card)).card;
     if (!ctx.ask) {
       return { ok: false, content: `Error: ${call.name} needs the user's approval, but nobody can answer right now. Do not retry; tell the user what you would do and ask them to confirm in chat.`, summary: 'Needs approval' };
     }
     const r = await ctx.ask({ kind: 'approval', title: card.title, body: card.body, headline: card.headline, content: card.content, fields: card.fields, url: card.url, image: card.image, tool: call.name });
+    logActivity(ctx.services.store.db, ctx.owner, {
+      kind: 'action',
+      title: card.title,
+      detail: [card.headline, ...(card.fields ?? []).map((f) => `${f.label}: ${f.value}`)].filter(Boolean).join('\n'),
+      outcome: r.decision === 'approve' ? 'approved' : r.decision === 'change' ? 'changes asked' : r.decision === 'deny' ? 'declined' : r.decision,
+      taskId: ctx.taskId,
+      tool: call.name,
+    });
     if (r.decision === 'change') {
       return { ok: false, content: `The user did not approve yet and asked for changes: "${r.answer ?? ''}". Apply the changes and call ${call.name} again (they will be asked again).`, summary: 'Changes requested' };
     }
@@ -224,9 +239,11 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
   let model = o.model;
   let firstByteMs = o.firstByteMs;
   const messages = [...o.messages];
+  setWordsSource(o.ctx, () => userWordsOf(messages));
   let text = '';
   let steps = 0;
   let toolCalls = 0;
+  const trace: { name: string; ok: boolean; summary: string; args: string }[] = [];
   let finishReason = 'stop';
   let inputTokens = 0;
   let outputTokens = 0;
@@ -274,6 +291,16 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
   while (steps < maxSteps) {
     if (o.signal.aborted) throw new AppError('cancelled', 'Cancelled.');
     takeNotes();
+    // spending limit / cost check-in (agent/spend.ts): stops paid work the user did not want
+    const stop = await spendGate(o.ctx);
+    if (stop) {
+      const sep = text && !/\s$/.test(text) ? '\n\n' : '';
+      text += sep + stop;
+      o.onEvent({ type: 'delta', text: sep + stop });
+      finalText = stop;
+      finishReason = 'spend_limit';
+      break;
+    }
     steps++;
     o.onEvent({ type: 'step', step: steps });
     // with a handoff the last step still gets tools; if it uses them, the work moves to the background
@@ -299,6 +326,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
         else if (chunk.type === 'usage') {
           inputTokens += chunk.inputTokens ?? 0;
           outputTokens += chunk.outputTokens ?? 0;
+          noteUsage(o.ctx, servedBy?.model ?? model, chunk.inputTokens ?? 0, chunk.outputTokens ?? 0);
         } else if (chunk.type === 'finish') finishReason = chunk.reason;
         else if (chunk.type === 'served') {
           servedBy = { provider: chunk.provider, model: chunk.model };
@@ -421,6 +449,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
         const r = held ? ({ ok: true, content: held, summary: 'Checking the design first' } as Awaited<ReturnType<typeof executeTool>>) : await executeTool(tool, call, o.ctx, o.toolTimeoutMs);
         if (r.display) displays.push(r.display);
         if (!r.ok) failedTools.push(call.name);
+        if (trace.length < 200) trace.push({ name: call.name, ok: r.ok, summary: String(r.summary ?? '').slice(0, 120), args: String(call.arguments ?? '').slice(0, 300) });
         o.onEvent({ type: 'tool_end', id: call.id, name: call.name, ok: r.ok, summary: friendlySummary(call.name, r.ok, r.summary), display: r.display, durationMs: Date.now() - started });
         return { call, r, args };
     };
@@ -474,6 +503,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
         } else if (chunk.type === 'usage') {
           inputTokens += chunk.inputTokens ?? 0;
           outputTokens += chunk.outputTokens ?? 0;
+          noteUsage(o.ctx, servedBy?.model ?? o.model, chunk.inputTokens ?? 0, chunk.outputTokens ?? 0);
         }
       }
       text += stepText;
@@ -482,5 +512,5 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
     }
   }
   const reply = (kept + finalText).trim() || lastInterim.trim();
-  return { text, steps, toolCalls, finishReason, inputTokens, outputTokens, displays, servedBy, reply, failedTools, handedOff };
+  return { text, steps, toolCalls, finishReason, inputTokens, outputTokens, displays, servedBy, reply, failedTools, handedOff, trace };
 }

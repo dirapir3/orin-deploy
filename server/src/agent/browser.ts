@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { assertPublicUrl, htmlToText, stripTags, decodeEntities, USER_AGENT } from './net.js';
 import { defineTool, type ToolContext } from './tools/types.js';
 import { domainMatches, revealLogin } from './vault.js';
+import { logActivity } from './activityLog.js';
 import { isRiskyControl } from './risk.js';
 
 /**
@@ -275,6 +276,7 @@ export const browserSubmitTool = defineTool({
     if (p.loginInfo) {
       ctx.secrets ??= new Set();
       if (p.loginInfo.password) ctx.secrets.add(p.loginInfo.password);
+      logActivity(ctx.services.store.db, ctx.owner, { kind: 'sign_in', title: `Signed in with "${p.loginInfo.name}"`, detail: new URL(p.form.action).hostname, outcome: 'login sent from the vault', taskId: ctx.taskId, tool: 'browser_submit' });
     }
     const body = new URLSearchParams([...p.values.entries()]).toString();
     const page =

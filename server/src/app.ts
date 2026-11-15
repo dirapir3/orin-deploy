@@ -2,6 +2,7 @@ import { durableHealth } from './durable/state.js';
 import { pagesRouter } from './agent/pages.js';
 import { noteActivity } from './lib/keepWarm.js';
 import { agentExtraRouter } from './routes/agentExtra.js';
+import { nodRouter, telegramWebhook } from './routes/nod.js';
 import { chatSyncRouter } from './routes/chatSync.js';
 import { uploadsRouter } from './routes/uploads.js';
 import { webAppRouter } from './webApp.js';
@@ -208,6 +209,9 @@ export function createApp(deps: Deps) {
   // Pages Orin made (Notes & pages): opened by a signed one-hour link, under a strict sandbox.
   app.use('/v1/pages', createRateLimiter(config, 'pages', 1), pagesRouter(() => agent.store));
 
+  // Telegram chat channel webhook (agent/telegram.ts): Telegram calls it, so no Orin sign-in; random path + secret header
+  if (agent) app.use('/v1/telegram', createRateLimiter(config, 'telegram', 2), telegramWebhook(deps));
+
   // Images made by the image tool. File names are random ids, so they are not guessable.
   app.use('/v1/media', express.static(agent.services.mediaDir, { fallthrough: true, index: false, dotfiles: 'deny', maxAge: '7d' }));
 
@@ -250,6 +254,7 @@ export function createApp(deps: Deps) {
   app.use(['/v1/agent', '/v1/connectors'], guestOk, createRateLimiter(config, 'agent', 4));
   app.use('/v1', agentRouter(deps));
   app.use('/v1', agentExtraRouter(deps));
+  app.use('/v1', nodRouter(deps));
   app.use('/v1', chatSyncRouter(deps));
   app.use('/v1', powersRouter(deps));
   app.use('/v1', uploadsRouter(deps));
