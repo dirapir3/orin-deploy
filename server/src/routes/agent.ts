@@ -1,3 +1,4 @@
+import { latestShot } from '../agent/progressShots.js';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { Deps } from '../app.js';
@@ -202,7 +203,9 @@ export function agentRouter(deps: Deps): Router {
 
   // ---- background tasks
   r.get('/agent/tasks', (req, res) => {
-    res.json({ tasks: st.listTasks(owner(req), { status: typeof req.query.status === 'string' ? req.query.status : undefined, unacked: req.query.unacked === '1', limit: Math.min(Number(req.query.limit) || 50, 200) }) });
+    const tasks = st.listTasks(owner(req), { status: typeof req.query.status === 'string' ? req.query.status : undefined, unacked: req.query.unacked === '1', limit: Math.min(Number(req.query.limit) || 50, 200) });
+    // newest progress picture (agent/progressShots.ts) for the thumbnail on a running task's card
+    res.json({ tasks: tasks.map((t) => ({ ...t, latestShot: latestShot(t.events ?? []) })) });
   });
   // "reply:<run id>" is work done inside a chat reply, listed in Activity next to the stored tasks
   // (see chatRuns.activity). It opens, stops and acks through the same routes, so every app build works.
@@ -222,7 +225,7 @@ export function agentRouter(deps: Deps): Router {
     }
     const t = st.getTask(owner(req), idParam(req));
     if (!t) throw new AppError('not_found', 'Task not found.');
-    res.json({ task: t });
+    res.json({ task: { ...t, latestShot: latestShot(t.events ?? []) } });
   });
   r.post('/agent/tasks', (req, res) => {
     if (!agent.enabled) throw new AppError('provider_not_configured', 'No tool-capable AI model is configured on the server.');

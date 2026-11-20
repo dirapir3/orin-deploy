@@ -1,3 +1,4 @@
+import { saveProgressShot, worthAShot } from '../progressShots.js';
 import { z } from 'zod';
 import { randomBytes } from 'node:crypto';
 import { commandRisk } from '../risk.js';
@@ -213,6 +214,21 @@ async function cardApproval(ref: string, field: string, ctx: ToolContext) {
   };
 }
 
+async function progressShot(ctx: ToolContext, step: string): Promise<void> {
+  try {
+    const r = await runBrowser(ctx, { action: 'progress' });
+    if (!r.ok || !r.screenshot || !ctx.taskId) return;
+    const bytes = await withSandbox(ctx, async (s) => {
+      const b = await s.readFile(r.screenshot!);
+      await s.exec(`rm -f ${shq(r.screenshot!)}`, { timeoutMs: 10_000 }).catch(() => undefined);
+      return b;
+    });
+    if (bytes?.length) saveProgressShot(ctx.services.store, ctx.services.mediaDir, ctx.baseUrl, ctx.taskId, bytes, { url: r.url ?? '', title: r.title ?? '', step });
+  } catch {
+    /* a missing progress picture is fine */
+  }
+}
+
 /** The last page each owner saw, so an approval card can name the page and the control. */
 const lastPage = new Map<string, { url: string; elements: El[] }>();
 /** The live-view link each owner last opened, so an approval card can offer "watch it" without starting anything. */
@@ -408,6 +424,8 @@ export const sandboxBrowserTool = defineTool({
     if (a.action === 'tabs' && Array.isArray(r.tabs)) return { content: r.tabs.map((t) => `${t.n}. ${t.title} — ${t.url}`).join('\n'), summary: `${r.tabs.length} tabs` };
     const ok = r.ok && !r.held;
     log(ctx, 'command', `Browser ${a.action}${a.url ? ` ${short(a.url, 60)}` : ''}`, ok || !!r.held, Date.now() - t0);
+    // a small progress picture for the task's Activity view (agent/progressShots.ts); never delays the step
+    if (ok && worthAShot(a.action, a, ctx.taskId)) void progressShot(ctx, `${a.action}${a.action === 'open' ? '' : a.ref ? ` [${a.ref}]` : ''}`);
     if (r.held && !r.url) return { ok: false, content: `${r.error} (control: "${r.control}")`, summary: 'Needs confirm' };
     return {
       ok: ok || !!r.held,

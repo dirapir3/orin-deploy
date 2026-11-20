@@ -36,6 +36,11 @@ def _token():
         os.close(fd)
     return open(TOKEN_FILE).read().strip()
 SHOTS = os.path.join(HOME, 'work', 'screenshots')
+# fields never shown in a progress picture: passwords, card details, one-time codes
+SECRET_FIELDS = ('input[type=password], input[autocomplete^=cc-], input[autocomplete=one-time-code], '
+                 'input[name*=card i], input[name*=cvc i], input[name*=cvv i], input[id*=card i], input[id*=cvc i], '
+                 'input[id*=cvv i], input[name*=otp i], input[name*=passcode i], iframe[src*=stripe], iframe[name*=card i], '
+                 'iframe[title*=card i], iframe[title*=payment i]')
 
 SEND_RE = re.compile(
     r'\b(send|submit|post|publish|tweet|reply|comment|share|buy|purchase|order|checkout|check out|pay|place|book|reserve|'
@@ -333,6 +338,21 @@ def serve():
             return snapshot(page())
         if kind == 'read':
             return snapshot(p, int(a.get('offset', 0)), int(a.get('limit', 6000)))
+        if kind == 'progress':
+            # a small progress picture for the task's Activity view: viewport only, compressed JPEG,
+            # with password, card and one-time-code fields masked out before the picture is taken
+            os.makedirs(SHOTS, exist_ok=True)
+            path = os.path.join(SHOTS, f'progress-{time.strftime("%Y%m%d-%H%M%S")}-{secrets.token_hex(3)}.jpg')
+            masks = []
+            try:
+                masks = [p.locator(SECRET_FIELDS)]
+            except Exception:
+                masks = []
+            try:
+                p.screenshot(path=path, type='jpeg', quality=55, scale='css', mask=masks, mask_color='#1d2a3a', timeout=8000)
+            except Exception as e:
+                return {'ok': False, 'error': f'progress shot failed: {str(e)[:200]}'}
+            return {'ok': True, 'url': p.url, 'title': p.title(), 'screenshot': path}
         if kind == 'screenshot':
             os.makedirs(SHOTS, exist_ok=True)
             # highlight: the control an approval card is about, scrolled into view and outlined for the shot
