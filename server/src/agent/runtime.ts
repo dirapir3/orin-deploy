@@ -1,3 +1,4 @@
+import { backgroundAi } from '../ai/userKeys.js';
 import { researchPageHtml, reportSummary } from './researchPage.js';
 import { tgApproval, tgNotify } from './telegram.js';
 import { writeProcedure, worthWriting } from './procedures.js';
@@ -55,6 +56,19 @@ export const CAPABILITY_NAMES: Record<string, string> = {
 /** A task result longer than this goes into a note; chat gets the opening and the note's card. */
 export const LONG_RESULT_CHARS = 1600;
 
+/** waits before a job parked for AI quota carries on: 20 min, 1 h, then every 3 h (Gemini's free day resets at midnight Pacific) */
+export const PARK_WAITS = [20 * 60_000, 60 * 60_000, 3 * 60 * 60_000];
+export const MAX_PARKS = Number(process.env.ORIN_MAX_PARKS ?? 6);
+
+/** every model in the chain failed on a rate limit or used-up quota (not a bad key, not a bad request) */
+export function isQuotaExhausted(e: unknown): boolean {
+  const err = e as { code?: string; message?: string } | undefined;
+  if (!err || typeof err.message !== 'string') return false;
+  if (err.code === 'cancelled' || err.code === 'invalid_api_key' || err.code === 'validation_error') return false;
+  if (err.code === 'provider_rate_limited') return true;
+  return /daily quota|quota (reached|exceeded|used up)|RESOURCE_EXHAUSTED|rate.?limit|HTTP 429/i.test(err.message);
+}
+
 /** The opening of a long result for chat: whole paragraphs up to about 600 characters, and a pointer to the note. */
 export function shortResult(text: string): string {
   const paras = text.trim().split(/\n{2,}/);
@@ -85,8 +99,15 @@ export class AgentRuntime {
 
   /** the provider for one owner's background work: their own key when they set one, else the server's */
   providerFor(owner: string): ChatProvider | null {
-    const u = this.userProviders.get(owner.split('#')[0]!);
+    const account = owner.split('#')[0]!;
+    const u = this.userProviders.get(account);
     if (u && u.until > Date.now()) return u.p;
+    // after a restart (or 12 h without a chat): rebuild it from the keys the app last chose
+    const restored = backgroundAi(this.store, account, this.config, { chat: this.provider, agent: this.provider }, this.services?.fetchImpl);
+    if (restored) {
+      this.userProviders.set(account, { p: restored, until: Date.now() + 12 * 3600_000 });
+      return restored;
+    }
     return this.provider;
   }
   private timers: NodeJS.Timeout[] = [];
@@ -391,6 +412,24 @@ export class AgentRuntime {
       this.store.addTaskEvent(task.id, 'done', 'Finished');
     } catch (e) {
       const msg = ctrl.signal.aborted ? 'Cancelled or timed out.' : (e as Error)?.message ?? String(e);
+      // every AI model is out of quota (the server's free Gemini keys hit their daily limit and the
+      // user's own key, if any, failed too): park the job and carry on from its checkpoint later,
+      // instead of ending it. A few times at most, so a quota that never comes back still ends it.
+      if (!ctrl.signal.aborted && isQuotaExhausted(e) && task.kind !== 'deep_research') {
+        const parks = (typeof task.input.parks === 'number' ? task.input.parks : 0) + 1;
+        if (parks <= MAX_PARKS) {
+          const waitMs = PARK_WAITS[Math.min(parks - 1, PARK_WAITS.length - 1)]!;
+          const cur = this.store.getTaskById(task.id)?.input ?? task.input;
+          this.store.updateTaskInput(task.id, { ...cur, parks, parked: true });
+          if (this.store.parkTask(task.id, Date.now() + waitMs)) {
+            const mins = Math.round(waitMs / 60_000);
+            this.store.addTaskEvent(task.id, 'waiting', `Every AI model is out of quota right now. Waiting ${mins} min, then carrying on from the last finished step (try ${parks} of ${MAX_PARKS}).`);
+            if (parks === 1) this.store.addInbox(task.owner, 'task_waiting', task.title, `The AI is out of quota for now, so this is paused, not lost. I'll pick it up from the last finished step in about ${mins} minutes. Adding your OmniRoute key in AI setup keeps long jobs from pausing.`, task.id);
+            logger.warn('background task parked: AI quota used up', { taskId: task.id, parks, waitMs });
+            return;
+          }
+        }
+      }
       this.store.addTaskEvent(task.id, 'error', msg);
       const cancelledByUser = this.store.getTaskById(task.id)?.status === 'cancelled';
       this.store.finishTask(task.id, ctrl.signal.aborted ? 'cancelled' : 'failed', { error: msg });
@@ -474,9 +513,16 @@ export class AgentRuntime {
     const system = buildAgentSystemPrompt(undefined, 'task', { character: task.owner.includes('#') ? task.owner.split('#')[1] : 'orin', timezone: tz, memories, recall: recall.episodesText, memoryOff: !memSettings.enabled, knowHow: knowHowFor(this.store, task.owner, prompt), tools: tools.map((t) => t.name), unavailable: [...this.unavailable(task.owner), ...offAppsNotice(appsOff)], inTask: true });
     const resume = Array.isArray(task.input.resume) ? (task.input.resume as ProviderMessage[]) : null;
     // A checkpoint means a server restart interrupted this task mid-way: carry on from it, a few times at most.
-    const restarts = task.input.checkpoint ? (typeof task.input.restarts === 'number' ? task.input.restarts : 0) + 1 : 0;
+    // a job parked for AI quota (see runTask) carries on from its checkpoint without counting as a restart
+    const parked = task.input.parked === true;
+    if (parked) {
+      this.store.updateTaskInput(task.id, { ...task.input, parked: false });
+      task = { ...task, input: { ...task.input, parked: false } };
+      this.store.addTaskEvent(task.id, 'resumed', 'Carrying on after the AI quota pause');
+    }
+    const restarts = task.input.checkpoint && !parked ? (typeof task.input.restarts === 'number' ? task.input.restarts : 0) + 1 : typeof task.input.restarts === 'number' ? task.input.restarts : 0;
     if (restarts > 3) throw new Error('It was interrupted by server restarts too many times. Ask me to start it again.');
-    if (restarts) {
+    if (restarts && !parked && task.input.checkpoint) {
       this.store.updateTaskInput(task.id, { ...task.input, restarts });
       this.store.addTaskEvent(task.id, 'resumed', 'Picking up where it left off after a server restart');
     }

@@ -39,13 +39,58 @@ export function parseDuckDuckGoLite(html: string): SearchResult[] {
   return out;
 }
 
+/** Bing wraps result links as bing.com/ck/a?...&u=a1<base64url of the real URL>. */
+export function unwrapBingLink(href: string): string {
+  const m = /[?&]u=a1([^&]+)/.exec(href);
+  if (!m) return href;
+  try {
+    const b64 = m[1]!.replace(/-/g, '+').replace(/_/g, '/');
+    const real = Buffer.from(b64 + '='.repeat((4 - (b64.length % 4)) % 4), 'base64').toString('utf8');
+    return /^https?:\/\//.test(real) ? real : href;
+  } catch {
+    return href;
+  }
+}
+
+/** Parses Bing's HTML results page (keyless; answers from datacenter IPs where DuckDuckGo returns its 202 bot page). */
+export function parseBingHtml(html: string): SearchResult[] {
+  const out: SearchResult[] = [];
+  for (const block of html.match(/<li class="b_algo"[\s\S]*?<\/li>/gi) ?? []) {
+    const h = /<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i.exec(block);
+    if (!h) continue;
+    const url = unwrapBingLink(decodeEntities(h[1] ?? ''));
+    if (!/^https?:/.test(url) || /bing\.com\/(ck|aclick)/.test(url)) continue;
+    const p = /<p[^>]*>([\s\S]*?)<\/p>/i.exec(block) ?? /<div class="b_caption"[^>]*>([\s\S]*?)<\/div>/i.exec(block);
+    out.push({ title: stripTags(h[2] ?? ''), url, snippet: p ? stripTags(p[1] ?? '') : '', source: 'bing' });
+  }
+  return out;
+}
+
+async function searchBing(svc: AgentServices, query: string, signal: AbortSignal): Promise<SearchResult[]> {
+  const res = await svc.fetchImpl(`https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=en&cc=US`, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+      Accept: 'text/html',
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+  });
+  if (res.status !== 200) throw new Error(`bing ${res.status}`);
+  const results = parseBingHtml(await res.text());
+  if (!results.length) throw new Error('bing returned no results');
+  return results;
+}
+
 async function searchDuckDuckGo(svc: AgentServices, query: string, signal: AbortSignal): Promise<SearchResult[]> {
   const res = await svc.fetchImpl(`https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}&kl=wt-wt`, {
     headers: { 'User-Agent': USER_AGENT, Accept: 'text/html' },
     signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
   });
+  // 202 = DuckDuckGo's bot check page (common from cloud servers like Render): no results in it.
   if (res.status !== 200) throw new Error(`duckduckgo ${res.status}`);
-  return parseDuckDuckGoLite(await res.text());
+  const results = parseDuckDuckGoLite(await res.text());
+  if (!results.length) throw new Error('duckduckgo returned no results');
+  return results;
 }
 
 async function searchWikipedia(svc: AgentServices, query: string, signal: AbortSignal, lang = 'en'): Promise<SearchResult[]> {
@@ -139,14 +184,23 @@ export async function webSearch(svc: AgentServices, query: string, signal: Abort
       warnings.push(`Exa failed (${(e as Error).message}); used the free search instead.`);
     }
   }
-  const [ddg, wiki] = await Promise.allSettled([searchDuckDuckGo(svc, query, signal), searchWikipedia(svc, query, signal)]);
+  const [bing, ddg, wiki] = await Promise.allSettled([
+    searchBing(svc, query, signal),
+    searchDuckDuckGo(svc, query, signal),
+    searchWikipedia(svc, query, signal),
+  ]);
   const results: SearchResult[] = [];
-  if (ddg.status === 'fulfilled') results.push(...ddg.value.slice(0, max));
-  else warnings.push('DuckDuckGo did not answer.');
+  let engine = 'Bing + Wikipedia';
+  if (bing.status === 'fulfilled') results.push(...bing.value.slice(0, max));
+  else if (ddg.status === 'fulfilled') {
+    results.push(...ddg.value.slice(0, max));
+    engine = 'DuckDuckGo + Wikipedia';
+  } else warnings.push('The free web search engines did not answer (Bing and DuckDuckGo).');
   if (wiki.status === 'fulfilled') {
     for (const w of wiki.value.slice(0, 2)) if (!results.some((r) => r.url === w.url)) results.push(w);
   }
-  return { results: results.slice(0, max + 2), engine: 'DuckDuckGo + Wikipedia', warnings };
+  if (!results.length && wiki.status === 'fulfilled') engine = 'Wikipedia';
+  return { results: results.slice(0, max + 2), engine, warnings };
 }
 
 export const webSearchTool = defineTool({

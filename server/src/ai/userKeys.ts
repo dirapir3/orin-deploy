@@ -596,5 +596,52 @@ export function requestAi(
     up = userProvidersRotation(ais, deps.config, deps.providers, deps.fetchImpl);
   }
   deps.agent.setUserProvider?.(account, up.agent);
+  rememberBackgroundAi(deps.agent.store, account, list);
   return up;
+}
+
+/**
+ * Background work (scheduled jobs, tasks that resume after a restart) has no request and so no
+ * X-Orin-AI header. Remember the sealed (server-encrypted) key choice the app last sent, so that work keeps using the user's own brain
+ * (OmniRoute) instead of falling back to the server's free Gemini keys after a restart.
+ */
+export function rememberBackgroundAi(st: AgentStore, account: string, refs: string[]): void {
+  try {
+    const value = JSON.stringify(refs);
+    const db = (st as unknown as { db: { prepare(s: string): { get(...a: unknown[]): unknown; run(...a: unknown[]): unknown } } }).db;
+    const cur = db.prepare("SELECT value FROM setup_settings WHERE owner = ? AND key = 'background_ai'").get(account) as { value?: string } | undefined;
+    if (cur?.value === value) return; // no write (and no Firebase save) when nothing changed
+    db.prepare("INSERT INTO setup_settings (owner, key, value, updated_at) VALUES (?, 'background_ai', ?, ?) ON CONFLICT(owner, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at").run(account, value, Date.now());
+  } catch {
+    /* best effort */
+  }
+}
+
+/** the user's own AI for background work, rebuilt from the remembered vault references; null when none */
+export function backgroundAi(
+  st: AgentStore,
+  account: string,
+  config: AppConfig,
+  server: { chat: ChatProvider | null; agent: ChatProvider | null },
+  fetchImpl?: FetchLike,
+): ChatProvider | null {
+  try {
+    const db = (st as unknown as { db: { prepare(s: string): { get(...a: unknown[]): unknown } } }).db;
+    const r = db.prepare("SELECT value FROM setup_settings WHERE owner = ? AND key = 'background_ai'").get(account) as { value?: string } | undefined;
+    const refs = r?.value ? (JSON.parse(r.value) as unknown) : null;
+    if (!Array.isArray(refs) || !refs.length) return null;
+    const vault = aiVault(st);
+    const ais: UserAi[] = [];
+    for (const ref of refs.slice(0, 20)) {
+      try {
+        ais.push(vault.resolve(account, String(ref)));
+      } catch {
+        /* key deleted since */
+      }
+    }
+    if (!ais.length) return null;
+    return (ais.length === 1 ? userProviders(ais[0]!, config, server, fetchImpl) : userProvidersRotation(ais, config, server, fetchImpl)).agent;
+  } catch {
+    return null;
+  }
 }

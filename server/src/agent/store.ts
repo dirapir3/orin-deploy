@@ -348,6 +348,9 @@ export class AgentStore {
     const noteCols = this.all('PRAGMA table_info(notes)').map((c) => s(c.name));
     if (!noteCols.includes('kind')) this.db.exec("ALTER TABLE notes ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'");
     if (!noteCols.includes('prev_body')) this.db.exec("ALTER TABLE notes ADD COLUMN prev_body TEXT NOT NULL DEFAULT ''");
+    // added with parked tasks: a task that ran out of AI quota waits in the queue until this time, then carries on
+    const taskCols = this.all('PRAGMA table_info(tasks)').map((c) => s(c.name));
+    if (!taskCols.includes('not_before')) this.db.exec('ALTER TABLE tasks ADD COLUMN not_before INTEGER');
     this.db.exec(
       "CREATE TABLE IF NOT EXISTS memory_episodes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, conversation_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT 'chat', turns INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (owner, conversation_id)); CREATE INDEX IF NOT EXISTS memory_episodes_owner ON memory_episodes(owner, updated_at);",
     );
@@ -597,7 +600,7 @@ export class AgentStore {
   }
   /** Atomically claims the oldest queued task. */
   claimNextTask(): Task | null {
-    const r = this.get("SELECT id FROM tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1");
+    const r = this.get("SELECT id FROM tasks WHERE status = 'queued' AND (not_before IS NULL OR not_before <= ?) ORDER BY created_at ASC LIMIT 1", Date.now());
     if (!r) return null;
     const changed = this.run("UPDATE tasks SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'", Date.now(), s(r.id));
     return changed ? this.getTaskById(s(r.id)) : null;
@@ -621,6 +624,18 @@ export class AgentStore {
   }
   ackTask(owner: string, id: string): boolean {
     return this.run('UPDATE tasks SET acked = 1 WHERE owner = ? AND id = ?', owner, id) > 0;
+  }
+  /**
+   * Parks a running task: back in the queue, not picked up before `until` (AI quota used up).
+   * Its checkpoint stays in its input, so it carries on from the last step that finished.
+   */
+  parkTask(id: string, until: number): boolean {
+    return this.run("UPDATE tasks SET status = 'queued', not_before = ? WHERE id = ? AND status = 'running'", until, id) > 0;
+  }
+  /** the earliest time a parked task may run again (null when nothing is parked) */
+  nextParkedAt(): number | null {
+    const r = this.get("SELECT MIN(not_before) AS t FROM tasks WHERE status = 'queued' AND not_before > ?", Date.now());
+    return r && r.t != null ? Number(r.t) : null;
   }
   /** Tasks left running by a crash/restart go back to the queue. */
   requeueStale(): number {
