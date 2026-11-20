@@ -38,7 +38,56 @@ import { withSandbox } from './sandbox.js';
  *                  pixels, each block's position and size) and lists the fixes. Repeat until it matches.
  */
 
-export const MATCH_PASS = 0.8;
+export const MATCH_PASS = 0.85;
+/** the honest overall number reported to the user, out of 100; MATCHES needs this much */
+export const FIDELITY_PASS = 90;
+export const MAX_DESIGN_ROUNDS = 8;
+
+/**
+ * Area-weighted share of the design's solid shapes that sit where the design has them:
+ * full credit within 3px, none at 24px or more off (or missing).
+ */
+export function layoutScore(diffs: { design: { w: number; h: number }; yours: unknown; dx: number; dy: number; dw: number; dh: number }[]): number {
+  let tot = 0, got = 0;
+  for (const d of diffs) {
+    const a = Math.max(1, d.design.w * d.design.h);
+    tot += a;
+    if (!d.yours) continue;
+    const off = Math.max(Math.abs(d.dx), Math.abs(d.dy), Math.abs(d.dw), Math.abs(d.dh));
+    got += a * (off <= 3 ? 1 : off >= 24 ? 0 : 1 - (off - 3) / 21);
+  }
+  return tot ? got / tot : 1;
+}
+
+/** one honest number out of 100: measured pixels/colours, measured layout, and the reviewer's score */
+export function fidelityScore(visual: number, layout: number, seen: number | null): number {
+  const s = seen == null || Number.isNaN(seen) ? null : Math.max(0, Math.min(10, seen)) / 10;
+  return Math.round(100 * (s == null ? 0.5 * visual + 0.5 * layout : 0.35 * visual + 0.35 * layout + 0.3 * s));
+}
+
+/** honest words for a fidelity number, so the answer never overstates it */
+export function fidelityWords(n: number): string {
+  if (n >= 97) return 'nearly identical';
+  if (n >= 90) return 'a close match with small differences';
+  if (n >= 80) return 'clearly the same design, visibly off in places';
+  if (n >= 65) return 'the same idea, with noticeable differences';
+  return 'not yet close to the design';
+}
+
+const roundsByDesign = new Map<string, { n: number; best: number; bestRound: number; at: number }>();
+function noteRound(key: string, score: number) {
+  const now = Date.now();
+  for (const [k, v] of roundsByDesign) if (now - v.at > 6 * 3600_000) roundsByDesign.delete(k);
+  const cur = roundsByDesign.get(key) ?? { n: 0, best: -1, bestRound: 0, at: now };
+  cur.n++;
+  cur.at = now;
+  if (score > cur.best) {
+    cur.best = score;
+    cur.bestRound = cur.n;
+  }
+  roundsByDesign.set(key, cur);
+  return cur;
+}
 const DIR = '/home/user/.orin/match';
 
 const fmtBlock = (b: Block) => `${b.colour} box at x ${b.x}, y ${b.y}, ${b.w}x${b.h}${b.fill < 0.92 ? ' (rounded or partly covered)' : ''}`;
@@ -267,8 +316,8 @@ const MATCH_SYSTEM =
 export const matchDesignTool = defineTool({
   name: 'match_design',
   description:
-    'Check a build against the design file it was built from, and get the exact fixes. It opens your build in a real browser on your computer at the design\'s exact screen size, lays the screenshot over the design and measures how close it is (colours, structure, pixels, and every card/button/bar\'s position and size against the design\'s), then looks at the two side by side and lists every visible difference with a CSS fix. Says MATCHES when the build is faithful (visual match 80% or more and score 8/10 or more), otherwise NOT YET. ' +
-    'Fix everything it lists and run it again (up to four rounds) before you show the user; if it still does not match, tell them the score and what is still off. ' +
+    'Check a build against the design file it was built from, and get the exact fixes. It opens your build in a real browser on your computer at the design\'s exact screen size, lays the screenshot over the design and measures how close it is (colours, structure, pixels, and every card/button/bar\'s position and size against the design\'s), then looks at the two side by side and lists every visible difference with a CSS fix. Gives one honest Fidelity score out of 100 (pixels and colours, where every box sits, and a strict side-by-side look) and says MATCHES at 90 or more, otherwise NOT YET. ' +
+    'Fix everything it lists, biggest first, and run it again (up to eight rounds) before you show the user. Tell the user the Fidelity number exactly as given; never call the build precise, exact, identical or pixel-perfect unless it said MATCHES at 97 or more. ' +
     'design: the picture path (designs/....png). Give exactly one of site (a site folder in your workspace), path (a folder or .html file on your computer, e.g. a Vite dist folder or the web build you will package as an app), or url (a public link, or http://localhost:PORT on your computer). For an Expo/React Native app, export it for web (npx expo export -p web) and check the dist folder.',
   schema: z.object({
     design: z.string().max(400).describe('The design picture, e.g. designs/3fa2c1d4e5f6.png'),
@@ -357,6 +406,7 @@ export const matchDesignTool = defineTool({
     const dBlocks = blocks(design, dBands[0]?.bg);
     const sBlocks = blocks(shot, bands(shot)[0]?.bg, 80);
     const bd = compareBlocks(dBlocks, sBlocks, shot);
+    const layout = layoutScore(bd);
     const off = bd.filter((d) => !d.yours || Math.abs(d.dx) > 3 || Math.abs(d.dy) > 3 || Math.abs(d.dw) > 3 || Math.abs(d.dh) > 3);
     const blockLines = off.slice(0, 18).map((d) =>
       d.yours
@@ -369,7 +419,7 @@ export const matchDesignTool = defineTool({
     const wide = dom && dom.scrollW > size.width + 2 ? `The page is ${dom.scrollW - size.width}px wider than the screen (sideways scrolling).` : '';
     const measured = [
       `Visual match: ${Math.round(fid.visual * 100)}% (colours ${Math.round(fid.colour * 100)}%, structure ${Math.round(fid.structure * 100)}%, pixels ${Math.round(fid.pixels * 100)}%; 100% = identical, 0% = a blank page). Pass is ${MATCH_PASS * 100}%.`,
-      `Blocks: ${bd.length - off.length} of ${bd.length} of the design's solid shapes are in place within 3px.${blockLines.length ? `\n${blockLines.join('\n')}` : ''}`,
+      `Layout: ${Math.round(layout * 100)}% (${bd.length - off.length} of ${bd.length} of the design's solid shapes are in place within 3px).${blockLines.length ? `\n${blockLines.join('\n')}` : ''}`,
       missingColours.length ? `Colours in the design that your build does not use: ${missingColours.join(', ')}.` : '',
       wide,
       run.errors?.length ? `Script errors: ${run.errors.join(' | ')}` : '',
@@ -380,7 +430,15 @@ export const matchDesignTool = defineTool({
     const view = (r: Raster) => png(size.kind === 'phone' ? r : resize(r, Math.min(r.w, 1200), (r.h * Math.min(r.w, 1200)) / r.w));
     const verdict = await look(ctx, MATCH_SYSTEM, `Design size ${size.width}x${size.height} CSS px.\n${measured}`, [view(design), view(shot), view(diff)], 5000);
     const score = verdict ? Number(/SCORE:\s*(\d+(?:\.\d+)?)/i.exec(verdict)?.[1] ?? NaN) : NaN;
-    const pass = fid.visual >= MATCH_PASS && (Number.isNaN(score) ? off.length <= Math.max(1, bd.length * 0.15) : score >= 8);
+    const overall = fidelityScore(fid.visual, layout, Number.isNaN(score) ? null : score);
+    const pass = overall >= FIDELITY_PASS && fid.visual >= MATCH_PASS && (Number.isNaN(score) ? layout >= 0.9 : score >= 8);
+    const rk = `${ctx.owner}|${a.design}`;
+    const round = noteRound(rk, overall);
+    const roundLine =
+      `Fidelity: ${overall}/100 (${fidelityWords(overall)}). Round ${round.n} of ${MAX_DESIGN_ROUNDS}. ` +
+      (round.n > 1 && round.bestRound !== round.n ? `Your best so far was round ${round.bestRound} at ${round.best}/100: this change made it worse, so undo it before trying another fix. ` : '') +
+      (!pass && round.n >= MAX_DESIGN_ROUNDS ? `That was the last round: stop and tell the user Fidelity ${round.best}/100 and what is still different. ` : '') +
+      `Tell the user this number as it is; do not round it up or describe it as more exact than "${fidelityWords(overall)}".`;
     // keep the overlay pictures so the user can see them on request
     let files = '';
     if (!pic.path.startsWith('/') && !ctx.incognito) {
@@ -398,10 +456,11 @@ export const matchDesignTool = defineTool({
       ok: true,
       content:
         `${pass ? (verdict ? 'MATCHES: the build is faithful to the design.' : 'MATCHES BY MEASUREMENT ONLY (NOT SEEN): the pixel and box measurements pass, but no model that can see compared the two pictures. Say in your answer that it was matched by measurement only.') : 'NOT YET: the build is still visibly different from the design. Fix the differences below, then run match_design again.'}\n` +
+        `${roundLine}\n` +
         `Checked ${run.url} at ${size.width}x${size.height} (${size.kind}) with ${run.engine}.\n\n${measured}\n\n` +
         (verdict ? `Side by side:\n${verdict}` : 'The side-by-side look was skipped (no model that can see pictures answered); go by the measurements.') +
         (files ? `\n\n${files}` : ''),
-      summary: `${pass ? 'Matches' : 'Not yet'}: ${Math.round(fid.visual * 100)}% visual${Number.isNaN(score) ? '' : `, ${score}/10`}`,
+      summary: `${pass ? 'Matches' : 'Not yet'}: fidelity ${overall}/100 (round ${round.n})`,
     };
   },
 });

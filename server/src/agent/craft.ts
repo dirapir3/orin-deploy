@@ -111,9 +111,9 @@ export const LEARNING: string[] = [
  */
 export const DESIGN_FILES = [
   'Design files: when the user sends a design to build (a mockup, a screenshot of an app or site, a Figma/Sketch/XD export, several screens), build it as-is, pixel for pixel, like a careful front-end developer. The design is the spec and beats every house-style rule above: its fonts, colours, sizes, spacing, radii, shadows, icons and text exactly, nothing added, removed or "improved" (no extra sections, no kit look, no different copy). The picture is saved on the server; its path is in the [Picture N saved as designs/....png] note on the message.',
-  '- 1. design_spec on each screen first: it measures the screen size, exact colours and every section, card and button box, and writes the text and type. Read it together with the picture itself; trust the measured numbers over your eye. 2. Build at the design\'s width: real text (never an image of the design), the named Google Fonts, CSS variables for the exact colours, inline SVG icons drawn to match, real images only if the user gave them (else a neutral block the same size and colour). 3. match_design on the build (site, sandbox path or url) and fix every difference it lists, biggest first; run it again until it says MATCHES, up to four rounds. 4. Then review_design only for broken things (errors, blank page, sideways scrolling); ignore its style advice where the design deliberately differs.',
+  '- 1. design_spec on each screen first: it measures the screen size, exact colours and every section, card and button box, and writes the text and type. Read it together with the picture itself; trust the measured numbers over your eye. 2. Build at the design\'s width: real text (never an image of the design), the named Google Fonts, CSS variables for the exact colours, inline SVG icons drawn to match, real images only if the user gave them (else a neutral block the same size and colour). 3. match_design on the build (site, sandbox path or url) and fix every difference it lists, biggest first; run it again until it says MATCHES, up to eight rounds. 4. Then review_design only for broken things (errors, blank page, sideways scrolling); ignore its style advice where the design deliberately differs.',
   '- Several screens: build each as its own route or tab with working navigation between them, and match_design each one. A phone design for a mobile app: build it as a web app at that width, match it, then package it (Capacitor/Expo) and say it was matched in the browser, not on a phone. A desktop-only design: keep it faithful at its width and make narrower screens tidy without changing the desktop look. If something in the picture cannot be read (blurry text, a photo you do not have), say which in one line instead of guessing.',
-  '- In your answer, say how close it got (match_design\'s visual match and score) and anything still different. Never call it identical unless match_design said MATCHES. When you hand the build to a background task, put the picture path(s) and "build it as-is, then match_design until it matches" in the task\'s goal: a task cannot see the chat\'s pictures otherwise.',
+  '- In your answer, give match_design\'s Fidelity number out of 100 exactly as it said, in plain words, and anything still different. Never call it precise, exact, identical or pixel-perfect unless match_design said MATCHES at 97 or more. When you hand the build to a background task, put the picture path(s) and "build it as-is, then match_design until it matches" in the task\'s goal: a task cannot see the chat\'s pictures otherwise.',
 ];
 
 const BUILD_TOOLS = ['write_file', 'sandbox_write_file', 'sandbox_write_files', 'sandbox_edit_file', 'publish_site'];
@@ -145,6 +145,7 @@ export function craftLines(tools: string[], mode: 'chat' | 'voice' | 'task'): st
 
 const UI_FILE = /\.(html?|css|jsx|tsx|vue|svelte)$/i;
 const CODE_FILE = /\.(m?js|cjs|ts|py|sh|go|rs|java|kt|rb|php)$/i;
+const OVERSTATES = /\b(precise(ly)?|exact(ly)? (match|like|the same)|identical|pixel[- ]perfect|perfect(ly)? match|matches perfectly|1:1)\b/i;
 const VERIFY_UI = new Set(['review_design', 'match_design']);
 /** words that turn a picture into a design to build ("build this", "make this screen", "clone", "code it") */
 const BUILD_WORDS = /\b(build|make|create|code|implement|replicate|recreate|clone|copy|convert|turn (this|it|these)|design|mock-?up|ui|screen|page|layout|pixel|as[- ]is|same as|exactly|figma|app)\b/i;
@@ -196,6 +197,8 @@ export class WorkTracker {
   private designDirty = false;
   private designMatched = false;
   private designRounds = 0;
+  private lastFidelity: number | null = null;
+  private overstateNoted = false;
   private designHeld = false;
   /** the last visual check passed without anyone seeing the result (no render, or no model that can see) */
   private visualLimit: string | null = null;
@@ -256,7 +259,9 @@ export class WorkTracker {
       this.designRounds++;
       this.designDirty = false;
       this.designMatched = /^MATCHES\b/.test(content);
-      if (!this.designMatched && this.designRounds < 4) this.designDirty = true; // still owes a fix and another look
+      const f = /Fidelity: (\d+)\/100/.exec(content);
+      if (f) this.lastFidelity = Number(f[1]);
+      if (!this.designMatched && this.designRounds < 8) this.designDirty = true; // still owes a fix and another look
     }
     if (ok && RUNS_CODE.has(name)) this.codeDirty = false;
     if (name === 'code_audit') {
@@ -293,7 +298,7 @@ export class WorkTracker {
     const ships = name === 'publish_site' || name === 'expo_build_ios' || (/^sandbox_(run|job)$/.test(name) && SHIP_CMD.test(cmd) && !/expo export/i.test(cmd));
     if (ships && this.design && this.canMatch && this.designDirty && !this.designHeld) {
       this.designHeld = true;
-      return `NOT RUN YET: ${name === 'publish_site' ? 'publishing' : 'this build'} is on hold because you are building from the user's design file and have not checked the build against it since your last change. Call match_design (design = the picture path, plus site/path/url of the build), fix what it lists until it says MATCHES (up to four rounds), then call ${name} again.`;
+      return `NOT RUN YET: ${name === 'publish_site' ? 'publishing' : 'this build'} is on hold because you are building from the user's design file and have not checked the build against it since your last change. Call match_design (design = the picture path, plus site/path/url of the build), fix what it lists until it says MATCHES (up to eight rounds), then call ${name} again.`;
     }
     if (!this.uiDirty || !this.canReview || this.held) return null;
     if (!ships) return null;
@@ -308,11 +313,17 @@ export class WorkTracker {
   gate(reply: string): string | null {
     if (this.gates >= this.maxGates) return null;
     let note: string | null = null;
+    // never overstate a design match (a 78/100 build was once called a "precise" match)
+    if (this.lastFidelity != null && this.lastFidelity < 97 && !this.overstateNoted && OVERSTATES.test(reply)) {
+      this.overstateNoted = true;
+      this.gates++;
+      return `Your answer overstates the design match. match_design measured Fidelity ${this.lastFidelity}/100. Rewrite the answer: give that number as it is, say plainly what is still different, and do not use words like precise, exact, identical, perfect or pixel-perfect.`;
+    }
     if (this.design && this.canMatch && this.designDirty) {
       note =
         this.designRounds === 0
-          ? 'Before you finish: you built from the user\'s design file but have not compared the result with it. Call match_design now (design = the picture path from the [Picture ... saved as ...] note, plus site, path or url of your build), fix every difference it lists, and run it again until it says MATCHES (up to four rounds). Then give your final answer with the match it reached.'
-          : 'Before you finish: match_design still says NOT YET. Fix the differences it listed (start with the biggest), then run match_design again. If after four rounds it still does not match, say so in your answer with the score and what is still different.';
+          ? 'Before you finish: you built from the user\'s design file but have not compared the result with it. Call match_design now (design = the picture path from the [Picture ... saved as ...] note, plus site, path or url of your build), fix every difference it lists, and run it again until it says MATCHES (up to eight rounds). Then give your final answer with the match it reached.'
+          : 'Before you finish: match_design still says NOT YET. Fix the differences it listed (start with the biggest), then run match_design again. If after eight rounds it still does not match, say so in your answer with the score and what is still different.';
       if (this.visualFail) note += ` Your last visual check failed (${this.visualFail.slice(0, 160)}). If it still cannot run, fix the cause if you can; otherwise say plainly in your answer that the build was NOT checked against the design and why. Never call it matched or verified.`;
       this.designDirty = false;
       this.uiDirty = false;
