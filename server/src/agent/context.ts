@@ -1,3 +1,4 @@
+import { NO_PROJECT_HINT, projectPrompt, resolveChatProject } from './projects.js';
 import { knowHowFor } from './knowledge.js';
 import type { AppConfig } from '../config.js';
 import type { ChatProvider, ProviderMessage } from '../ai/types.js';
@@ -124,6 +125,15 @@ export async function buildAgentContext(
   const memoryOpts = { recall: recall.episodesText, memoryOff: !deps.persona.incognito && !settings.enabled, project: body.project?.name };
   const system = buildAgentSystemPrompt(body.preferences, body.mode, { ...deps.persona, memories, knowHow, ...memoryOpts });
   const out: ProviderMessage[] = [{ role: 'system', content: system }];
+  // the project this chat builds (agent/projects.ts): she carries on with the same code, design and deployment
+  if (!deps.persona.incognito && body.mode !== 'voice') {
+    try {
+      const proj = resolveChatProject(deps.store, deps.owner, body.conversationId, body.project);
+      out.push({ role: 'system', content: proj ? projectPrompt(proj) : NO_PROJECT_HINT });
+    } catch {
+      /* project memory is optional */
+    }
+  }
   if (summary) out.push({ role: 'system', content: `Summary of the earlier part of this conversation:\n${summary}` });
   out.push(...msgs);
   const fullSystem = deps.persona.lite

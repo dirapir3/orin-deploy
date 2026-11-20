@@ -1,3 +1,4 @@
+import { projectForChat, projectPrompt } from './projects.js';
 import { backgroundAi } from '../ai/userKeys.js';
 import { researchPageHtml, reportSummary } from './researchPage.js';
 import { tgApproval, tgNotify } from './telegram.js';
@@ -510,7 +511,7 @@ export class AgentRuntime {
     const tools = withoutOffApps(this.tools.available(task.owner, this.services, { inTask: true }), appsOff).filter((t) => memSettings.enabled || !MEMORY_TOOLS.has(t.name));
     const recall = memSettings.enabled ? memoryContext(this.store, task.owner, { query: prompt.slice(0, 4000), conversationId: typeof task.input.conversationId === 'string' ? task.input.conversationId : null }) : { memories: [], episodesText: '' };
     const memories = [...recall.memories, ...this.store.listLessons(task.owner).filter((l) => !recall.memories.some((m) => m.id === l.id))];
-    const system = buildAgentSystemPrompt(undefined, 'task', { character: task.owner.includes('#') ? task.owner.split('#')[1] : 'orin', timezone: tz, memories, recall: recall.episodesText, memoryOff: !memSettings.enabled, knowHow: knowHowFor(this.store, task.owner, prompt), tools: tools.map((t) => t.name), unavailable: [...this.unavailable(task.owner), ...offAppsNotice(appsOff)], inTask: true });
+    let system = buildAgentSystemPrompt(undefined, 'task', { character: task.owner.includes('#') ? task.owner.split('#')[1] : 'orin', timezone: tz, memories, recall: recall.episodesText, memoryOff: !memSettings.enabled, knowHow: knowHowFor(this.store, task.owner, prompt), tools: tools.map((t) => t.name), unavailable: [...this.unavailable(task.owner), ...offAppsNotice(appsOff)], inTask: true });
     const resume = Array.isArray(task.input.resume) ? (task.input.resume as ProviderMessage[]) : null;
     // A checkpoint means a server restart interrupted this task mid-way: carry on from it, a few times at most.
     // a job parked for AI quota (see runTask) carries on from its checkpoint without counting as a restart
@@ -533,6 +534,10 @@ export class AgentRuntime {
       const keep = msgs.filter((m, i) => !(i === 0 && m.role === 'system') && !(m.role === 'system' && m.content.startsWith('You are carrying on this job')));
       this.store.updateTaskInput(task.id, { ...task.input, resume: compactTranscript(keep), checkpoint: true, restarts });
     };
+    // a job started from a chat that builds a project works on that same project (agent/projects.ts)
+    const convId = typeof task.input.conversationId === 'string' ? task.input.conversationId : null;
+    const proj = convId ? projectForChat(this.store, task.owner, convId) : null;
+    if (proj) system = `${system}\n\n${projectPrompt(proj)}`;
     const messages: ProviderMessage[] = resume?.length
       ? [
           { role: 'system', content: system },

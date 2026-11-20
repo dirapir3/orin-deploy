@@ -1,3 +1,4 @@
+import { noteProjectToolUse } from './projects.js';
 import { z } from 'zod';
 import { logActivity } from './activityLog.js';
 import { policyCard, setWordsSource, userWordsOf } from './policy.js';
@@ -211,6 +212,7 @@ export async function executeTool(tool: ToolDef | undefined, call: ToolCall, ctx
     ]);
     let content = res.content;
     for (const sec of ctx.secrets ?? []) if (sec.length >= 3) content = content.split(sec).join('[hidden]');
+    if (res.ok !== false && ctx.conversationId && !ctx.incognito) noteProjectToolUse(ctx.services.store, ctx.owner, ctx.conversationId, call.name, parsed.data as Record<string, unknown>, content);
     return { ok: res.ok !== false, content, summary: res.summary ?? (res.ok === false ? 'Failed' : 'Done'), display: res.display };
   } catch (e) {
     if (ctx.signal.aborted) throw e;

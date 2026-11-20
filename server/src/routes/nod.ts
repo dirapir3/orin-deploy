@@ -11,6 +11,7 @@ import { listCards, saveCard, isCardRow } from '../agent/cards.js';
 import { connectTelegram, disconnectTelegram, getTg, handleUpdate, publicTg, setTelegramOptions } from '../agent/telegram.js';
 import { getOffers, setOffers } from '../agent/offers.js';
 import { requestBaseUrl } from './agentChat.js';
+import { createProject, deleteProject, linkChat, listProjects, projectForChat, unlinkChat, type BuildProject } from '../agent/projects.js';
 
 const owner = (req: Request) => agentOwnerKey(req);
 const account = (req: Request) => requesterKey(req);
@@ -91,6 +92,26 @@ export function nodRouter(deps: Deps): Router {
     const b = parseBody(z.object({ on: z.boolean().optional(), weekday: z.number().int().min(0).max(6).optional(), hour: z.number().int().min(0).max(23).optional(), timezone: z.string().max(60).optional() }), req.body);
     res.json({ offers: setOffers(st, owner(req), { ...b, timezone: b.timezone && isValidTimezone(b.timezone) ? b.timezone : undefined }) });
   });
+
+  // ---- project memory (agent/projects.ts): the project each chat builds
+  const pub = (p: BuildProject | null) => (p ? { id: p.id, name: p.name, kind: p.kind, stack: p.stack, design: p.design, workspace: p.workspace, deployUrl: p.deployUrl, decisions: p.decisions, openIssues: p.openIssues, updatedAt: p.updatedAt } : null);
+  r.get('/agent/build-projects', (req, res) => res.json({ projects: listProjects(st, owner(req), 50).map(pub) }));
+  r.get('/agent/build-projects/chat/:cid', (req, res) => res.json({ project: pub(projectForChat(st, owner(req), String(req.params.cid ?? ''))) }));
+  r.post('/agent/build-projects/chat/:cid', (req, res) => {
+    const cid = String(req.params.cid ?? '').slice(0, 80);
+    const b = parseBody(z.object({ projectId: z.string().max(80).optional(), newName: z.string().trim().min(1).max(80).optional(), unlink: z.boolean().optional() }), req.body);
+    if (!cid) throw new AppError('validation_error', 'chat id needed');
+    if (b.unlink) {
+      unlinkChat(st, owner(req), cid);
+      return res.json({ project: null });
+    }
+    if (b.newName) return res.json({ project: pub(createProject(st, owner(req), b.newName, { conversationId: cid })) });
+    if (!b.projectId) throw new AppError('validation_error', 'projectId or newName needed');
+    const p = linkChat(st, owner(req), cid, b.projectId);
+    if (!p) throw new AppError('not_found', 'No such project');
+    res.json({ project: pub(p) });
+  });
+  r.delete('/agent/build-projects/:id', (req, res) => res.json({ deleted: deleteProject(st, owner(req), String(req.params.id ?? '')) }));
 
   return r;
 }

@@ -1,3 +1,4 @@
+import { projectMemoryTool } from './projectMemory.js';
 import { browserTools } from '../browser.js';
 import { extraTools } from './extra.js';
 import { ToolRegistry, type ToolDef } from './types.js';
@@ -94,6 +95,7 @@ export const ALL_TOOLS: ToolDef[] = [
   ...mailTools,
   ...powerTools,
   ...nodTools,
+  projectMemoryTool,
 ];
 
 export function buildToolRegistry(extra: ToolDef[] = []): ToolRegistry {
