@@ -115,7 +115,7 @@ export async function expoWhoAmI(svc: AgentServices, token: string, signal: Abor
 export const EXPO_APP: TokenAppSpec = {
   id: 'expo',
   name: 'Expo',
-  description: 'Builds your iPhone (iOS) apps in Expo\'s cloud, no Mac needed; linking a project and every build ask you first.',
+  description: 'Builds your Android APKs and iPhone (iOS) apps in Expo\'s cloud, no Mac needed; linking a project and every build ask you first.',
   tokenLabel: 'Personal access token',
   tokenHelp:
     'expo.dev → your account → Settings → Access tokens → Create token. This is your Expo account only: builds for real iPhones also need Apple signing set up on Expo (paid Apple Developer account); simulator builds do not.',
@@ -365,7 +365,8 @@ export function describeBuild(b: ExpoBuild): string {
   if (b.status === 'IN_QUEUE' || b.status === 'NEW') l.push(`  Waiting in Expo's queue${b.queuePosition ? ` (position ${b.queuePosition})` : ''}${b.estimatedWaitTimeLeftSeconds ? `, about ${Math.ceil(b.estimatedWaitTimeLeftSeconds / 60)} min left` : ''}.`);
   if (b.status === 'FINISHED' && b.artifacts?.buildUrl) {
     const sim = /\.tar\.gz(\?|$)/.test(b.artifacts.buildUrl) || b.distribution === 'SIMULATOR';
-    l.push(`  Download: ${b.artifacts.buildUrl}${sim ? ' (iOS Simulator app, .tar.gz — runs on a Mac simulator, not on an iPhone)' : ' (.ipa for iPhones)'}`);
+    const apk = /\.apk(\?|$)/.test(b.artifacts.buildUrl) || b.platform === 'ANDROID';
+    l.push(`  Download: ${b.artifacts.buildUrl}${apk ? ' (APK: open it on an Android phone to install)' : sim ? ' (iOS Simulator app, .tar.gz — runs on a Mac simulator, not on an iPhone)' : ' (.ipa for iPhones)'}`);
     if (b.expirationDate) l.push(`  Expo keeps it until ${b.expirationDate.slice(0, 10)}.`);
   }
   if (b.error?.message) l.push(`  Error${b.error.errorCode ? ` ${b.error.errorCode}` : ''}: ${clip(b.error.message, 800)}${b.error.docsUrl ? ` (${b.error.docsUrl})` : ''}`);
@@ -432,7 +433,7 @@ async function listBuilds(svc: AgentServices, token: string, appId: string, limi
     svc,
     token,
     `query OrinBuilds($appId: String!, $offset: Int!, $limit: Int!, $filter: BuildFilter) { app { byId(appId: $appId) { id builds(offset: $offset, limit: $limit, filter: $filter) { ${BUILD_FIELDS} } } } }`,
-    { appId, offset: 0, limit, filter: { platform: 'IOS' } },
+    { appId, offset: 0, limit, filter: {} },
     signal,
   );
   return d.app?.byId?.builds ?? [];
@@ -596,7 +597,7 @@ export const expoBuildIosTool = defineTool({
 export const expoBuildStatusTool = defineTool({
   name: 'expo_build_status',
   description:
-    'Status of EAS iOS builds: one build by id (optionally waiting up to wait_minutes for it to finish), or the recent iOS builds of a project folder. Gives the download link (.ipa for iPhones, .tar.gz for the simulator), the build page, and for a failed build the error and the last log lines. save_to_computer downloads a finished build into the project folder.',
+    'Status of EAS builds (iOS and Android): one build by id (optionally waiting up to wait_minutes for it to finish), or the recent iOS builds of a project folder. Gives the download link (.ipa for iPhones, .tar.gz for the simulator), the build page, and for a failed build the error and the last log lines. save_to_computer downloads a finished build into the project folder.',
   schema: z.object({
     build_id: z.string().max(80).optional(),
     path: pathArg.optional().describe('project folder, to list its recent iOS builds when no build_id is given'),
@@ -639,4 +640,97 @@ export const expoBuildStatusTool = defineTool({
   },
 });
 
-export const expoTools: ToolDef[] = [expoCheckTool, expoSetupIosTool, expoBuildIosTool, expoBuildStatusTool];
+
+// ---------------------------------------------------------------- Android (APK)
+
+/** node script: an "apk" profile in eas.json (installable file, not a Play Store bundle) and android.package in app.json */
+function androidSetupScript(pkg: string | null): string {
+  return `const fs=require('fs');const out=[];
+let eas=null;try{eas=JSON.parse(fs.readFileSync('eas.json','utf8'))}catch(e){}
+if(!eas){eas=${JSON.stringify(DEFAULT_EAS_JSON)};out.push('created eas.json');}
+eas.build=eas.build||{};
+if(!eas.build.apk){eas.build.apk={distribution:'internal',android:{buildType:'apk'}};out.push('added apk profile to eas.json');}
+fs.writeFileSync('eas.json',JSON.stringify(eas,null,2)+'\\n');
+let have=null;
+if(fs.existsSync('app.json')){const a=JSON.parse(fs.readFileSync('app.json','utf8'));const c=a.expo?a.expo:a;c.android=c.android||{};have=c.android.package||null;
+const want=${JSON.stringify(pkg)};if(!have&&want){c.android.package=want;have=want;fs.writeFileSync('app.json',JSON.stringify(a,null,2)+'\\n');out.push('set android.package '+want);}}
+console.log(${JSON.stringify(MARK)}+JSON.stringify({out,have}));`;
+}
+
+export const expoBuildAndroidTool = defineTool({
+  name: 'expo_build_android',
+  description:
+    'Build an installable Android APK of an Expo project in Expo\'s cloud (EAS Build) and give the download link. It prepares what is missing first: an "apk" profile in eas.json, android.package in app.json, the link to an EAS project on the user\'s Expo account (eas init), and an Android signing key that Expo generates and keeps. No Google account is needed. Uses one of the user\'s Expo plan builds, so the user approves first. With wait_minutes it follows the build until it finishes (Free plan builds usually take 10 to 20 minutes, longer in the queue); else follow it with expo_build_status.',
+  schema: z.object({
+    path: pathArg,
+    package: z
+      .string()
+      .regex(/^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/, 'reverse-domain, lowercase, e.g. com.yourname.appname')
+      .max(155)
+      .optional()
+      .describe('Android package name when the project has none, e.g. com.fa.myapp'),
+    wait_minutes: z.number().int().min(0).max(10).optional(),
+  }),
+  label: () => 'Building the Android app on Expo…',
+  needs: (p) => expoAndSandboxNeeds(p),
+  approval: (a) => ({
+    title: 'Build Android app on Expo',
+    headline: a.path,
+    body: `Orin wants to link ${a.path} to your Expo account if it is not yet, and build an installable Android APK in Expo's cloud. It uses one of your Expo plan's Android builds (the Free plan includes a monthly allowance and never charges extra). Nothing is published to the Play Store.`,
+    fields: [{ label: 'Project folder', value: a.path }, ...(a.package ? [{ label: 'Android package', value: a.package }] : [])],
+  }),
+  timeoutMs: 24 * 60_000,
+  handler: async (a, ctx) => {
+    const token = tokenFor(ctx);
+    let p = await inspectProject(ctx, a.path);
+    if (!p.isExpo) return { ok: false, content: blockersFor(p)[0] ?? 'Not an Expo project.', summary: 'Not an Expo project' };
+    const slug = (p.slug ?? p.name ?? 'app').toLowerCase().replace(/[^a-z0-9]/g, '') || 'app';
+    const pkg = a.package ?? `com.orin.${/^[a-z]/.test(slug) ? slug : `app${slug}`}`.slice(0, 150);
+    const steps: string[] = [];
+    const s1 = hide(ctx.owner, await withSandbox(ctx, (s) => s.exec(`node -e ${shq(androidSetupScript(pkg))}`, { cwd: p.dir, timeoutMs: 60_000 })));
+    const line = s1.stdout.split('\n').find((l) => l.startsWith(MARK));
+    if (!line) return { ok: false, content: `Could not write the build settings: ${clip(s1.stderr || s1.stdout, 600)}`, summary: 'Setup failed' };
+    const done = JSON.parse(line.slice(MARK.length)) as { out: string[]; have: string | null };
+    steps.push(...done.out);
+    if (!done.have) return { ok: false, content: `The app config is ${p.dynamicConfig ?? 'not app.json'}, so set expo.android.package to ${pkg} in it yourself, then call again.`, summary: 'Needs a package name' };
+    if (!p.projectId) {
+      const t0 = Date.now();
+      const r = hide(ctx.owner, await withSandbox(ctx, (s) => s.exec(`${EAS} init --non-interactive --force 2>&1 | tail -25`, { cwd: p.dir, timeoutMs: 7 * 60_000, envs: runEnv(token, p.git) })));
+      p = await inspectProject(ctx, a.path);
+      log(ctx, 'command', p.projectId ? 'Linked the project to Expo (eas init)' : 'eas init did not link the project', Boolean(p.projectId), Date.now() - t0);
+      if (!p.projectId) return { ok: false, content: `Linking with eas init failed (exit ${r.exitCode}): ${easFailure(r.stdout + r.stderr)}\n\n${clip(r.stdout + r.stderr, 2500)}`, summary: 'Not linked' };
+      steps.push(`linked to EAS project ${p.projectId}`);
+    }
+    const cmd = `${EAS} build --platform android --profile apk --non-interactive --no-wait --json 2>/tmp/orin-eas-build.err; c=$?; echo; echo "--- log ---"; tail -40 /tmp/orin-eas-build.err; rm -f /tmp/orin-eas-build.err; exit $c`;
+    const t0 = Date.now();
+    const r = hide(ctx.owner, await withSandbox(ctx, (s) => s.exec(cmd, { cwd: p.dir, timeoutMs: 11 * 60_000, envs: runEnv(token, p.git) })));
+    const builds = parseBuildJson(r.stdout.split('--- log ---')[0] ?? '');
+    log(ctx, 'command', builds.length ? 'Started Android build on Expo (apk)' : 'Android build on Expo did not start', builds.length > 0, Date.now() - t0);
+    if (!builds.length) {
+      const out = r.stdout + r.stderr;
+      const why = /keystore/i.test(out) ? 'Expo needs an Android signing key and could not make one without questions. Run `npx eas-cli credentials -p android` once in the project from a terminal (it makes and stores the key), then build again.' : easFailure(out);
+      return { ok: false, content: `${steps.length ? `Done: ${steps.join('; ')}.\n` : ''}The Android build did not start (exit ${r.exitCode}): ${why}\n\n${clip(out, 3000)}`, summary: 'Build not started' };
+    }
+    let b = builds[0]!;
+    const until = Date.now() + (a.wait_minutes ?? 0) * 60_000;
+    while (!DONE.has(b.status) && Date.now() < until) {
+      await sleep(Math.min(30_000, Math.max(1000, until - Date.now())), ctx.signal);
+      b = await getBuild(ctx.services, token, b.id, ctx.signal);
+    }
+    let out = describeBuild(b).replace(' (.ipa for iPhones)', ' (APK: open it on an Android phone to install)');
+    if (b.status === 'ERRORED' && b.logFiles?.length) {
+      const tail = await logTail(ctx.services, b.logFiles, ctx.signal, ctx.owner);
+      if (tail) out += `\n\nLast log lines:\n${tail}`;
+    }
+    const page = buildPage(b);
+    const finished = b.status === 'FINISHED';
+    return {
+      ok: b.status !== 'ERRORED',
+      content: `${steps.length ? `Done first: ${steps.join('; ')}.\n` : ''}${out}${finished ? '' : `\n\nStill building. Check it with expo_build_status (build_id ${b.id}, wait_minutes to follow it).`}`,
+      summary: finished ? 'Android APK ready' : b.status === 'ERRORED' ? 'Android build failed' : 'Android build started',
+      ...(finished && b.artifacts?.buildUrl ? { display: { kind: 'page' as const, url: b.artifacts.buildUrl, title: 'Android APK' } } : page ? { display: { kind: 'page' as const, url: page, title: 'Android build' } } : {}),
+    };
+  },
+});
+
+export const expoTools: ToolDef[] = [expoCheckTool, expoSetupIosTool, expoBuildIosTool, expoBuildStatusTool, expoBuildAndroidTool];

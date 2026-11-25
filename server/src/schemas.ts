@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 export const MAX_MESSAGE_CHARS = 32_000;
 export const MAX_MESSAGES = 200;
-export const MAX_IMAGES_PER_MESSAGE = 4;
+export const MAX_IMAGES_PER_MESSAGE = 6;
 
 export const PreferencesSchema = z
   .object({
@@ -35,7 +35,7 @@ export const ChatMessageSchema = z.object({
   role: z.enum(['user', 'assistant']),
   content: z.string().max(MAX_MESSAGE_CHARS),
   images: z.array(ImageSchema).max(MAX_IMAGES_PER_MESSAGE).optional(),
-  documents: z.array(DocumentSchema).max(3).optional(),
+  documents: z.array(DocumentSchema).max(10).optional(),
 });
 
 export const ChatRequestSchema = z

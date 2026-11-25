@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { heicToJpeg } from "../agent/heic.js";
 import { Router, type Request } from "express";
 import multer from "multer";
 import type { Deps } from "../app.js";
@@ -68,12 +69,16 @@ export function uploadsRouter(deps: Deps): Router {
         typeof req.body?.conversationId === "string"
           ? req.body.conversationId
           : undefined;
+      let name = Buffer.from(file.originalname || "file", "latin1").toString("utf8");
+      let mimeType = file.mimetype;
+      let data: Buffer = readFileSync(file.path);
+      // iPhone photos (HEIC): turned into a JPEG so the model can see them and every screen can show them
+      const heic = await heicToJpeg(name, mimeType, data);
+      if (heic) ({ name, mimeType, data } = heic);
       const meta = await saveUpload(agent.services, owner(req), {
-        name: Buffer.from(file.originalname || "file", "latin1").toString(
-          "utf8",
-        ),
-        mimeType: file.mimetype,
-        data: readFileSync(file.path),
+        name,
+        mimeType,
+        data,
         ...(conversationId ? { conversationId } : {}),
         pdfText: extractPdfText,
       });

@@ -680,3 +680,43 @@ export function resolveUploadDocuments(
     }
   });
 }
+
+
+const VISION_MIME = { png: "image/png", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" } as const;
+/** pictures bigger than this are left to the tools (Gemini takes ~20 MB per request in total) */
+const MAX_VISION_BYTES = 7_000_000;
+
+/**
+ * A picture sent as a file (a design export, a screenshot picked from Files) is also shown to the model
+ * as a picture on the newest message, so it looks at it with vision instead of reading it with tools.
+ * Only the newest user message, at most `max` pictures in total; HEIC and other formats stay files.
+ */
+export function attachUploadImages(
+  svc: AgentServices,
+  owner: string,
+  messages: { role: string; images?: { mimeType: string; data: string }[] | undefined; documents?: DocLike[] | undefined }[],
+  sniffKind: (b: Uint8Array) => keyof typeof VISION_MIME | null,
+  max = 6,
+): number {
+  let last: (typeof messages)[number] | undefined;
+  for (const m of messages) if (m.role === "user") last = m;
+  if (!last?.documents?.length) return 0;
+  let added = 0;
+  for (const d of last.documents) {
+    if (!d.uploadId) continue;
+    if ((last.images?.length ?? 0) >= max) break;
+    try {
+      const { meta, file } = getUpload(svc, owner, d.uploadId);
+      if (meta.kind !== "image" || meta.size > MAX_VISION_BYTES) continue;
+      const buf = readFileSync(file);
+      const kind = sniffKind(buf);
+      if (!kind) continue;
+      last.images = [...(last.images ?? []), { mimeType: VISION_MIME[kind], data: buf.toString("base64") }];
+      d.text += `\nThis picture is attached to the message: look at it directly (no tools needed to see it).`;
+      added++;
+    } catch {
+      /* a missing upload is already explained in its text */
+    }
+  }
+  return added;
+}

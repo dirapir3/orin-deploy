@@ -68,6 +68,7 @@ export const CODING_CRAFT: string[] = [
   '8. Audit before you call it ready: run the Code Auditor on the project (code_audit start, fix the code, code_audit recheck after each round, then code_audit finish). Its verdict (READY, NOT_READY, BLOCKED, UNTESTED, NEEDS_REVIEW) is what you report; only READY means ready. Never weaken, skip or delete a test to get there.',
   '9. Report honestly: the result first, then what you checked with the real numbers (12 of 12 tests pass, the page opened at phone size) and what you did not test.',
   'iPhone (iOS) apps: build them with Expo in Expo\'s cloud, no Mac needed: expo_check (what is missing), expo_setup_ios (eas.json, bundle ID, link to the user\'s Expo account), expo_build_ios, then expo_build_status for the download. The ios-simulator profile needs only the Expo token; a build for real iPhones needs Apple signing the user sets up on Expo with their own paid Apple Developer account, which you cannot create, pay for or sign in to. Never ask for the Expo token in chat: it goes on the Apps page (Expo). Never submit to the App Store.',
+  'Android apps (an APK the user installs on a phone): build the Expo project with expo_build_android (it adds the apk profile, the package name and the Expo link itself; Expo makes and keeps the signing key, no Google account needed), with wait_minutes 10, then expo_build_status until it is FINISHED, and give the APK download link. Before the build, check the app runs: expo export -p web in the project and look at it with sandbox_preview.',
   'Edits to existing code: change only what the job needs, match the project\'s style and libraries, use sandbox_edit_file with exact text for small changes, and keep every existing test passing. Big jobs (a whole app, a migration) go in a background task so they can run long; long builds or installs go in sandbox_job.',
 ];
 
@@ -295,7 +296,7 @@ export class WorkTracker {
    */
   preflight(name: string, args: unknown): string | null {
     const cmd = args && typeof args === 'object' && typeof (args as Record<string, unknown>).command === 'string' ? ((args as Record<string, unknown>).command as string) : '';
-    const ships = name === 'publish_site' || name === 'expo_build_ios' || (/^sandbox_(run|job)$/.test(name) && SHIP_CMD.test(cmd) && !/expo export/i.test(cmd));
+    const ships = name === 'publish_site' || name === 'expo_build_ios' || name === 'expo_build_android' || (/^sandbox_(run|job)$/.test(name) && SHIP_CMD.test(cmd) && !/expo export/i.test(cmd));
     if (ships && this.design && this.canMatch && this.designDirty && !this.designHeld) {
       this.designHeld = true;
       return `NOT RUN YET: ${name === 'publish_site' ? 'publishing' : 'this build'} is on hold because you are building from the user's design file and have not checked the build against it since your last change. Call match_design (design = the picture path, plus site/path/url of the build), fix what it lists until it says MATCHES (up to eight rounds), then call ${name} again.`;

@@ -1,4 +1,5 @@
 import { latestShot } from '../agent/progressShots.js';
+import { knownLiveLink } from '../agent/tools/computer.js';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { Deps } from '../app.js';
@@ -225,7 +226,9 @@ export function agentRouter(deps: Deps): Router {
     }
     const t = st.getTask(owner(req), idParam(req));
     if (!t) throw new AppError('not_found', 'Task not found.');
-    res.json({ task: { ...t, latestShot: latestShot(t.events ?? []) } });
+    // "Watch it live" while it runs: only a live view that is already open (nothing is started for it)
+    const liveUrl = t.status === 'running' ? knownLiveLink(owner(req)) : null;
+    res.json({ task: { ...t, latestShot: latestShot(t.events ?? []), liveUrl } });
   });
   r.post('/agent/tasks', (req, res) => {
     if (!agent.enabled) throw new AppError('provider_not_configured', 'No tool-capable AI model is configured on the server.');

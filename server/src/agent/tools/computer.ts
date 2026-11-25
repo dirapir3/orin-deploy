@@ -444,6 +444,11 @@ export function browserPageOpen(owner: string): { url: string } | null {
   return p?.url ? { url: p.url } : null;
 }
 
+/** The live-view link already open for this owner (nothing is started), for "Watch it live" on a running task. */
+export function knownLiveLink(owner: string): string | null {
+  return liveLink.get(owner) ?? null;
+}
+
 /** Opens (or reuses) the live view of her browser; returns the link, or why it could not start. */
 export async function openLiveView(ctx: ToolContext): Promise<{ url?: string; error?: string }> {
   const known = liveLink.get(ctx.owner);

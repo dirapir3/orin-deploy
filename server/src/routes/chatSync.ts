@@ -30,6 +30,13 @@ export interface SyncConv {
   updatedAt: number;
   lastMessageAt: number;
 }
+export interface SyncFile {
+  uploadId: string;
+  name: string;
+  mimeType: string;
+  kind: string;
+  size: number;
+}
 export interface SyncMsg {
   id: string;
   conversationId: string;
@@ -37,6 +44,8 @@ export interface SyncMsg {
   content: string;
   status?: string;
   model?: string | null;
+  /** files sent with the message: only references (the bytes stay in the owner's uploads) */
+  files?: SyncFile[];
   createdAt: number;
   updatedAt: number;
   /** when this server copy last changed (for pulls) */
@@ -67,6 +76,10 @@ const Msg = z.object({
   content: z.string().max(200_000),
   status: z.string().max(20).optional(),
   model: z.string().max(100).nullable().optional(),
+  files: z
+    .array(z.object({ uploadId: z.string().min(1).max(100), name: z.string().max(200), mimeType: z.string().max(120), kind: z.string().max(20), size: z.number().int().nonnegative() }))
+    .max(10)
+    .optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });

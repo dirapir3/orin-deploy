@@ -5,7 +5,7 @@ import { AppError, toAppError } from '../errors.js';
 import { logger } from '../logger.js';
 import { agentIdOf, agentOwnerKey, requesterKey } from '../middleware/auth.js';
 import type { UserProviders } from '../ai/userKeys.js';
-import type { ChatRequestBody } from '../schemas.js';
+import { MAX_IMAGES_PER_MESSAGE, type ChatRequestBody } from '../schemas.js';
 import { buildAgentContext } from '../agent/context.js';
 import { getMemorySettings, MEMORY_TOOLS, noteTurn } from '../agent/memory.js';
 import { getCharacter } from '../agent/persona.js';
@@ -15,7 +15,8 @@ import { chatRuns } from '../agent/chatRuns.js';
 import { buildWorkContext } from '../agent/workContext.js';
 import { quickTools, wantsQuickLane } from '../agent/quickLane.js';
 import { offAppsNotice, withoutOffApps } from '../agent/apps.js';
-import { resolveUploadDocuments } from '../agent/uploads.js';
+import { attachUploadImages, resolveUploadDocuments } from '../agent/uploads.js';
+import { sniff } from '../agent/designImage.js';
 import { resolveDesignImages } from '../agent/designFiles.js';
 import { amendments, runKey } from '../agent/amendments.js';
 import { alongsideContext, passAlong, saidText, type Alongside } from '../agent/alongside.js';
@@ -52,6 +53,8 @@ export async function streamAgentChat(deps: Deps, req: Request, res: Response, b
   const account = requesterKey(req);
   // uploaded files: the model sees the server's own record of each upload (outline, hand-off, how to work on it)
   resolveUploadDocuments(agent.services, owner, body.messages);
+  // pictures sent as files are shown to the model as pictures too (vision, not OCR tools)
+  if (provider.supportsVision || provider.isDemo) attachUploadImages(agent.services, owner, body.messages, sniff, MAX_IMAGES_PER_MESSAGE);
   const timezone = body.timezone && isValidTimezone(body.timezone) ? body.timezone : undefined;
   if (agent.store.usageToday(account, 'chat') >= dailyLimits().chat) throw new AppError('rate_limited', `You've reached today's limit of ${dailyLimits().chat} messages. It resets at midnight UTC.`);
   const incognito = Boolean(body.incognito);
