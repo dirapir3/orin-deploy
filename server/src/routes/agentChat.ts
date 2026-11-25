@@ -1,3 +1,4 @@
+import type { ProviderMessage } from '../ai/types.js';
 import { dailyLimits } from './agentExtra.js';
 import type { Request, Response } from 'express';
 import type { Deps } from '../app.js';
@@ -157,6 +158,8 @@ export async function streamAgentChat(deps: Deps, req: Request, res: Response, b
   run.attach(res, 0);
   const started = Date.now();
   let chars = 0;
+  /** the conversation as of the last finished tool step (for carrying on after an AI outage) */
+  let lastWork: ProviderMessage[] | null = null;
   let served: { provider: string; model: string } = { provider: provider.id, model };
   sse(res, 'meta', { runId: run.id, provider: provider.id, model, demo: false, agent: true, tools: runTools.length, lane: lite ? 'quick' : 'full', trimmedMessages: ctx.trimmed, summarized: ctx.summarized, incognito });
   agent.store.bumpUsage(account, 'chat');
@@ -194,7 +197,12 @@ export async function streamAgentChat(deps: Deps, req: Request, res: Response, b
         sse(res, 'status', { text: `Waiting ${Math.round(ms / 1000)}s for the AI` });
       },
       // after every tool step: the point a restart or Try again carries the work on from
-      onCheckpoint: incognito ? undefined : (msgs, steps) => chatRuns.journal?.checkpoint(run, msgs, steps),
+      onCheckpoint: incognito
+        ? undefined
+        : (msgs, steps) => {
+            lastWork = steps > 0 ? [...msgs] : null;
+            chatRuns.journal?.checkpoint(run, msgs, steps);
+          },
       // what the user writes in this chat while this reply works (agent/amendments.ts)
       takeNotes: () => amendments.take(runKey(run.id)),
       // a call: a heavy tool or a long turn hands the rest to the background at once
@@ -256,6 +264,28 @@ export async function streamAgentChat(deps: Deps, req: Request, res: Response, b
     usage.record(req.auth, { kind: 'chat', provider: served.provider, model: served.model, status: 'ok', inputTokens: result.inputTokens || undefined, outputTokens: result.outputTokens || undefined, units: chars, durationMs: Date.now() - started });
   } catch (err) {
     const e = toAppError(err);
+    // The AI went down or ran out of quota in the middle of real work (an app build, a long job):
+    // carry the work on as a background task, which waits out the outage and picks up from the last
+    // step, instead of ending with an error and losing the work.
+    const outage = e.code === 'provider_unavailable' || e.code === 'provider_rate_limited' || e.code === 'timeout';
+    if (outage && lastWork && !controller.signal.aborted && !incognito && body.mode !== 'voice') {
+      try {
+        const lastUser = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+        const title = lastUser.replace(/\s+/g, ' ').trim().slice(0, 80) || 'Carrying on';
+        const note = agent.continueInBackground(owner, { title, prompt: lastUser, messages: lastWork, conversationId, timezone, from: runKey(run.id) });
+        if (note) {
+          run.handedOff = true;
+          const text = `The AI service paused (${e.message.replace(/\.$/, '')}). ${note}`;
+          run.outcome = { status: 'done', result: text };
+          logger.warn('agent chat handed off after an AI outage', { code: e.code, provider: provider.id });
+          sse(res, 'delta', { text: (chars ? '\n\n' : '') + text });
+          sse(res, 'done', { finishReason: 'stop', demo: false, reply: text, handedOff: true });
+          return;
+        }
+      } catch (handErr) {
+        logger.warn('hand-off after an outage failed', { message: (handErr as Error).message });
+      }
+    }
     if (e.code !== 'cancelled') logger.warn('agent chat failed', { code: e.code, provider: provider.id, message: e.message });
     usage.record(req.auth, { kind: 'chat', provider: provider.id, model, status: e.code === 'cancelled' ? 'cancelled' : 'error', durationMs: Date.now() - started, errorCode: e.code });
     run.outcome = controller.signal.aborted ? { status: 'cancelled' } : { status: 'failed', error: e.message };

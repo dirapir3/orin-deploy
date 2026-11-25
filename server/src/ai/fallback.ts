@@ -171,7 +171,12 @@ export class FallbackChatProvider implements ChatProvider {
     const fresh = (c: FallbackCandidate, m: string) =>
       (this.cooling.get(this.kid(c)) ?? 0) <= t0 && (this.cooling.get(`${this.kid(c)}|${m}`) ?? 0) <= t0;
     const anyFresh = plan.some((c) => this.modelsFor(c, req).some((m) => fresh(c, m)));
+    // A provider that refused this exact request (HTTP 400 on a tool step, e.g. history from another
+    // model it will not take): its other keys would refuse it too, so go to the next provider, and
+    // rest nothing, because the provider itself is fine for other requests.
+    const refusedGroups = new Set<string>();
     for (const c of plan) {
+      if (refusedGroups.has(c.group)) continue;
       const allModels = this.modelsFor(c, req);
       const models = anyFresh ? allModels.filter((m) => fresh(c, m)) : allModels;
       if (models.length === 0) continue;
@@ -193,6 +198,14 @@ export class FallbackChatProvider implements ChatProvider {
           this.health.recordOk(this.kid(c), this.now());
           return;
         } catch (err) {
+          const refused = !started && !req.signal.aborted && (req.tools?.length ?? 0) > 0 && err instanceof AppError && err.code === 'provider_bad_request' && /HTTP 400/.test(err.message) && plan.some((x) => x.group !== c.group && !refusedGroups.has(x.group));
+          if (refused) {
+            refusedGroups.add(c.group);
+            this.onFallback({ label: c.label, code: 'provider_bad_request', message: (err as Error).message });
+            errors.push({ label: c.label, err });
+            lastErr = null;
+            break;
+          }
           if (started || req.signal.aborted || !isFallbackError(err)) throw err;
           lastErr = err;
           // A bad key fails for every model; anything else may be specific to this model.
@@ -202,6 +215,7 @@ export class FallbackChatProvider implements ChatProvider {
           if (err instanceof AppError && err.code === 'invalid_api_key') break;
         }
       }
+      if (refusedGroups.has(c.group)) continue;
       const err = lastErr;
       this.cooling.set(this.kid(c), this.now() + cooldownMs(err));
       this.health.recordFail(this.kid(c), this.now(), err instanceof AppError ? err.code : 'error', (err as Error)?.message ?? '');
