@@ -94,6 +94,10 @@ export function providerHttpError(status: number, providerName: string, bodySnip
     }
     return new AppError('provider_rate_limited', `${providerName} is rate limiting requests. Try again shortly.`);
   }
+  if (status === 400 && /api_key_invalid|api key (expired|not valid|invalid)|api key was reported as leaked/.test(lower)) {
+    // Gemini answers a bad or expired key with 400, not 401: treat it as a key problem (the next key is tried)
+    return new AppError('invalid_api_key', `${providerName} rejected one of the server's API keys (expired or invalid).`);
+  }
   if (status === 400 || status === 404 || status === 422) {
     if (lower.includes('content') && (lower.includes('policy') || lower.includes('filter'))) {
       return new AppError('content_filtered', 'The request was blocked by the provider content policy.');

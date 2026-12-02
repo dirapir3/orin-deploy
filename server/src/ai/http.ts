@@ -33,6 +33,11 @@ export async function providerFetch(
     } catch {
       /* ignore */
     }
+    if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+      // the provider's own reason, without anything that looks like a key, so a refusal can be diagnosed
+      const reason = snippet.replace(/AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|key=[^&\s"]+/g, '[key]').replace(/\s+/g, ' ').slice(0, 400);
+      console.warn(`[ai] ${providerName} HTTP ${res.status}: ${reason}`);
+    }
     throw providerHttpError(res.status, providerName, snippet);
   }
   return res;
